@@ -1,4 +1,5 @@
 use std::env;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
@@ -9,8 +10,69 @@ use ort::{
     session::{Session, builder::GraphOptimizationLevel},
     value::Tensor,
 };
+use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokenizers::Tokenizer;
+
+const DEFAULT_EXPORTED_RELEX_DIR: &str =
+    "_tmp/gliner-export/artifacts/gliner-relex-large-v0.5-onnx";
+const DEFAULT_MANAGED_RELEX_DIR: &str = ".openhuman/models/gliner-relex-large-v0.5-onnx";
+const DEFAULT_RELEX_RELEASE_BASE_URL: &str =
+    "https://github.com/sanil-23/GLiNER/releases/download/tinyhumans-gliner-relex-v0.5-onnx.1";
+const MODEL_FILE_NAME: &str = "model_quantized.onnx";
+const FALLBACK_MODEL_FILE_NAME: &str = "model.onnx";
+const TOKENIZER_FILE_NAME: &str = "tokenizer.json";
+const TOKENIZER_CONFIG_FILE_NAME: &str = "tokenizer_config.json";
+const GLINER_CONFIG_FILE_NAME: &str = "gliner_config.json";
+#[cfg(target_os = "windows")]
+const ORT_DYLIB_FILE_NAME: &str = "onnxruntime.dll";
+#[cfg(target_os = "macos")]
+const ORT_DYLIB_FILE_NAME: &str = "libonnxruntime.dylib";
+
+struct BundleAsset {
+    remote_name: &'static str,
+    local_name: &'static str,
+    sha256: &'static str,
+}
+
+const CORE_BUNDLE_ASSETS: &[BundleAsset] = &[
+    BundleAsset {
+        remote_name: MODEL_FILE_NAME,
+        local_name: MODEL_FILE_NAME,
+        sha256: "7D4B8D35750D0AEC35DA0EB1EDFE33076C6958B8CD6EEC4560C59822536C9AEF",
+    },
+    BundleAsset {
+        remote_name: TOKENIZER_FILE_NAME,
+        local_name: TOKENIZER_FILE_NAME,
+        sha256: "0FD23B86F1BACEE52F4485FCD4441B923132302BED55BC5E081172CA013E7654",
+    },
+    BundleAsset {
+        remote_name: TOKENIZER_CONFIG_FILE_NAME,
+        local_name: TOKENIZER_CONFIG_FILE_NAME,
+        sha256: "3157274603C17459B0589DBB6818A47714D780718A6D0EB505C10347C466F2CD",
+    },
+    BundleAsset {
+        remote_name: GLINER_CONFIG_FILE_NAME,
+        local_name: GLINER_CONFIG_FILE_NAME,
+        sha256: "FF6D7FEFD65F721515A3822BB074F2A36EC9B66AC75DAA400E2465FFE52F02BA",
+    },
+];
+
+#[cfg(target_os = "windows")]
+const PLATFORM_BUNDLE_ASSETS: &[BundleAsset] = &[BundleAsset {
+    remote_name: ORT_DYLIB_FILE_NAME,
+    local_name: ORT_DYLIB_FILE_NAME,
+    sha256: "EF720FC44A4EA48626BFE1EBD29642DE20222D7F104A509EA305D9F3CB3B7850",
+}];
+#[cfg(target_os = "macos")]
+const PLATFORM_BUNDLE_ASSETS: &[BundleAsset] = &[BundleAsset {
+    remote_name: ORT_DYLIB_FILE_NAME,
+    local_name: ORT_DYLIB_FILE_NAME,
+    sha256: "285C8CD1E53856507B9B2E38EE9AFFC69AA6E90AC30F8670DC8195710CA14B77",
+}];
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+const PLATFORM_BUNDLE_ASSETS: &[BundleAsset] = &[];
 
 const DEFAULT_ENTITY_LABELS: &[&str] = &[
     "person",
@@ -50,7 +112,7 @@ const DEFAULT_RELATION_LABELS: &[&str] = &[
 #[command(version, about = "Smoke-test GLiNER relex ONNX inference from Rust")]
 struct Args {
     #[arg(long, env = "GLINER_RELEX_MODEL_DIR")]
-    model_dir: PathBuf,
+    model_dir: Option<PathBuf>,
     #[arg(long)]
     text: String,
     #[arg(long = "entity-label")]
@@ -121,6 +183,7 @@ struct RelationHit {
 
 #[derive(Debug, Serialize)]
 struct ExtractionResult {
+    bundle_dir: String,
     entities: Vec<EntityHit>,
     relations: Vec<RelationHit>,
 }
@@ -143,7 +206,8 @@ fn default_max_width() -> usize {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    ensure_ort_dylib_path();
+    let bundle_dir = resolve_bundle_dir(args.model_dir.as_deref())?;
+    ensure_ort_dylib_path(&bundle_dir);
 
     let entity_labels = if args.entity_labels.is_empty() {
         DEFAULT_ENTITY_LABELS
@@ -162,12 +226,15 @@ fn main() -> Result<()> {
         args.relation_labels.clone()
     };
 
-    let mut runtime = Runtime::load(&args.model_dir)?;
-    let result = runtime.extract(&args.text, &entity_labels, &relation_labels, args.threshold)?;
+    let mut runtime = Runtime::load(&bundle_dir)?;
+    let mut result =
+        runtime.extract(&args.text, &entity_labels, &relation_labels, args.threshold)?;
+    result.bundle_dir = bundle_dir.display().to_string();
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&result)?);
     } else {
+        println!("Bundle: {}", result.bundle_dir);
         println!("Entities:");
         for entity in &result.entities {
             println!(
@@ -199,9 +266,10 @@ fn main() -> Result<()> {
 
 impl Runtime {
     fn load(model_dir: &Path) -> Result<Self> {
-        let tokenizer_path = model_dir.join("tokenizer.json");
-        let model_path = model_dir.join("model.onnx");
-        let config_path = model_dir.join("gliner_config.json");
+        let tokenizer_path = model_dir.join(TOKENIZER_FILE_NAME);
+        let model_path =
+            model_file_path(model_dir).context("missing model.onnx/model_quantized.onnx")?;
+        let config_path = model_dir.join(GLINER_CONFIG_FILE_NAME);
 
         let tokenizer = Tokenizer::from_file(&tokenizer_path).map_err(|err| {
             anyhow!(
@@ -210,7 +278,7 @@ impl Runtime {
             )
         })?;
         let config = serde_json::from_slice::<BundleConfig>(
-            &std::fs::read(&config_path)
+            &fs::read(&config_path)
                 .with_context(|| format!("failed to read {}", config_path.display()))?,
         )
         .with_context(|| format!("failed to parse {}", config_path.display()))?;
@@ -236,6 +304,7 @@ impl Runtime {
         let tokens = split_whitespace_tokens(text);
         if tokens.is_empty() {
             return Ok(ExtractionResult {
+                bundle_dir: String::new(),
                 entities: Vec::new(),
                 relations: Vec::new(),
             });
@@ -319,10 +388,283 @@ impl Runtime {
         }
 
         Ok(ExtractionResult {
+            bundle_dir: String::new(),
             entities,
             relations,
         })
     }
+}
+
+fn resolve_bundle_dir(explicit_dir: Option<&Path>) -> Result<PathBuf> {
+    if let Some(explicit_dir) = explicit_dir {
+        let resolved = explicit_bundle_dir(explicit_dir)?;
+        if bundle_complete(&resolved) {
+            return Ok(resolved);
+        }
+        return Err(anyhow!(
+            "bundle at {} is missing required files",
+            resolved.display()
+        ));
+    }
+
+    let managed_dir = default_managed_bundle_dir();
+    if bundle_complete(&managed_dir) {
+        return Ok(managed_dir);
+    }
+
+    let local_export = default_bundle_dir();
+    if bundle_complete(&local_export) {
+        return Ok(local_export);
+    }
+
+    ensure_managed_bundle(&managed_dir)?;
+    if bundle_complete(&managed_dir) {
+        return Ok(managed_dir);
+    }
+
+    Err(anyhow!(
+        "failed to prepare a usable GLiNER relex bundle under {}",
+        managed_dir.display()
+    ))
+}
+
+fn explicit_bundle_dir(explicit: &Path) -> Result<PathBuf> {
+    if explicit.is_dir() {
+        return Ok(explicit.to_path_buf());
+    }
+    if explicit.is_file()
+        && explicit
+            .file_name()
+            .is_some_and(|name| name == FALLBACK_MODEL_FILE_NAME || name == MODEL_FILE_NAME)
+    {
+        return explicit
+            .parent()
+            .map(Path::to_path_buf)
+            .context("model file path is missing a parent directory");
+    }
+
+    Err(anyhow!(
+        "expected --model-dir to be a bundle directory or model file, got {}",
+        explicit.display()
+    ))
+}
+
+fn default_bundle_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")))
+        .join(DEFAULT_EXPORTED_RELEX_DIR)
+}
+
+fn default_managed_bundle_dir() -> PathBuf {
+    if let Ok(path) = env::var("GLINER_RELEX_CACHE_DIR") {
+        return PathBuf::from(path);
+    }
+
+    directories::UserDirs::new()
+        .map(|dirs| dirs.home_dir().join(DEFAULT_MANAGED_RELEX_DIR))
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_MANAGED_RELEX_DIR))
+}
+
+fn bundle_complete(bundle_dir: &Path) -> bool {
+    bundle_dir.join(TOKENIZER_FILE_NAME).exists()
+        && bundle_dir.join(GLINER_CONFIG_FILE_NAME).exists()
+        && model_file_path(bundle_dir).is_some()
+}
+
+fn model_file_path(bundle_dir: &Path) -> Option<PathBuf> {
+    for file_name in [MODEL_FILE_NAME, FALLBACK_MODEL_FILE_NAME] {
+        let candidate = bundle_dir.join(file_name);
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn ensure_ort_dylib_path(bundle_dir: &Path) {
+    if env::var_os("ORT_DYLIB_PATH").is_some() {
+        return;
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        let bundled = bundle_dir.join(ORT_DYLIB_FILE_NAME);
+        if bundled.exists() {
+            // SAFETY: This process intentionally configures ORT before the runtime is initialized.
+            unsafe {
+                env::set_var("ORT_DYLIB_PATH", bundled);
+            }
+            return;
+        }
+    }
+
+    if let Some(lib_path) = env::var_os("ORT_LIB_LOCATION") {
+        let candidate = PathBuf::from(lib_path);
+        if candidate.is_file() {
+            // SAFETY: This process intentionally configures ORT before the runtime is initialized.
+            unsafe {
+                env::set_var("ORT_DYLIB_PATH", candidate);
+            }
+            return;
+        }
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        {
+            let runtime_lib = candidate.join(ORT_DYLIB_FILE_NAME);
+            if runtime_lib.exists() {
+                // SAFETY: This process intentionally configures ORT before the runtime is initialized.
+                unsafe {
+                    env::set_var("ORT_DYLIB_PATH", runtime_lib);
+                }
+                return;
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let Some(user_profile) = env::var_os("USERPROFILE") else {
+            return;
+        };
+        let pattern = PathBuf::from(user_profile)
+            .join("AppData/Local/uv/cache/archive-v0/*/onnxruntime/capi/onnxruntime.dll")
+            .to_string_lossy()
+            .replace('\\', "/");
+        if let Ok(paths) = glob(&pattern) {
+            for candidate in paths.flatten() {
+                if candidate.exists() {
+                    // SAFETY: This process intentionally configures ORT before the runtime is initialized.
+                    unsafe {
+                        env::set_var("ORT_DYLIB_PATH", &candidate);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn ensure_managed_bundle(bundle_dir: &Path) -> Result<()> {
+    if bundle_complete(bundle_dir) {
+        return Ok(());
+    }
+
+    fs::create_dir_all(bundle_dir)
+        .with_context(|| format!("failed to create {}", bundle_dir.display()))?;
+
+    let base_url = env::var("GLINER_RELEX_BASE_URL")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_RELEX_RELEASE_BASE_URL.to_string());
+    let client = Client::builder()
+        .build()
+        .context("failed to construct HTTP client")?;
+
+    for asset in CORE_BUNDLE_ASSETS
+        .iter()
+        .chain(PLATFORM_BUNDLE_ASSETS.iter())
+    {
+        let target = bundle_dir.join(asset.local_name);
+        download_asset_if_needed(&client, &base_url, asset, &target)?;
+    }
+
+    Ok(())
+}
+
+fn download_asset_if_needed(
+    client: &Client,
+    base_url: &str,
+    asset: &BundleAsset,
+    target: &Path,
+) -> Result<()> {
+    if file_matches_sha256(target, asset.sha256)? {
+        return Ok(());
+    }
+
+    let url = format!(
+        "{}/{}",
+        base_url.trim_end_matches('/'),
+        asset.remote_name.trim_start_matches('/')
+    );
+    let tmp = target.with_extension("download");
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+
+    let mut last_error: Option<anyhow::Error> = None;
+    for attempt in 1..=3 {
+        let _ = fs::remove_file(&tmp);
+        match download_asset_once(client, &url, asset, &tmp, target) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_error = Some(err.context(format!(
+                    "attempt {attempt} failed for {}",
+                    asset.remote_name
+                )));
+            }
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| anyhow!("failed to download {}", asset.remote_name)))
+}
+
+fn download_asset_once(
+    client: &Client,
+    url: &str,
+    asset: &BundleAsset,
+    tmp: &Path,
+    target: &Path,
+) -> Result<()> {
+    let mut response = client
+        .get(url)
+        .send()
+        .with_context(|| format!("failed to start asset download {url}"))?;
+    if !response.status().is_success() {
+        return Err(anyhow!(
+            "failed to download asset {}, status {}",
+            asset.remote_name,
+            response.status()
+        ));
+    }
+
+    let mut file =
+        fs::File::create(tmp).with_context(|| format!("failed to create {}", tmp.display()))?;
+    response
+        .copy_to(&mut file)
+        .with_context(|| format!("failed writing {}", tmp.display()))?;
+
+    if !asset.sha256.is_empty() && !file_matches_sha256(tmp, asset.sha256)? {
+        let _ = fs::remove_file(tmp);
+        return Err(anyhow!(
+            "checksum mismatch for downloaded asset {}",
+            asset.remote_name
+        ));
+    }
+
+    fs::rename(tmp, target).with_context(|| format!("failed to finalize {}", target.display()))?;
+    Ok(())
+}
+
+fn file_matches_sha256(path: &Path, expected: &str) -> Result<bool> {
+    if expected.is_empty() {
+        return Ok(path.exists());
+    }
+    if !path.exists() {
+        return Ok(false);
+    }
+    let bytes = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+    let actual = sha256_hex(&bytes);
+    Ok(actual.eq_ignore_ascii_case(expected))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut output = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        output.push_str(&format!("{byte:02x}"));
+    }
+    output
 }
 
 fn split_whitespace_tokens(text: &str) -> Vec<TokenSlice> {
@@ -538,45 +880,4 @@ fn extract_bool_2d(value: &ort::value::DynValue) -> Result<Array2<bool>> {
 
 fn sigmoid(value: f32) -> f32 {
     1.0 / (1.0 + (-value).exp())
-}
-
-fn ensure_ort_dylib_path() {
-    if env::var_os("ORT_DYLIB_PATH").is_some() {
-        return;
-    }
-
-    if let Some(lib_path) = env::var_os("ORT_LIB_LOCATION") {
-        let candidate = PathBuf::from(lib_path);
-        if candidate.is_file() {
-            unsafe {
-                env::set_var("ORT_DYLIB_PATH", candidate);
-            }
-            return;
-        }
-        let dll = candidate.join("onnxruntime.dll");
-        if dll.exists() {
-            unsafe {
-                env::set_var("ORT_DYLIB_PATH", dll);
-            }
-            return;
-        }
-    }
-
-    let Some(user_profile) = env::var_os("USERPROFILE") else {
-        return;
-    };
-    let pattern = PathBuf::from(user_profile)
-        .join("AppData/Local/uv/cache/archive-v0/*/onnxruntime/capi/onnxruntime.dll")
-        .to_string_lossy()
-        .replace('\\', "/");
-    if let Ok(paths) = glob(&pattern) {
-        for candidate in paths.flatten() {
-            if candidate.exists() {
-                unsafe {
-                    env::set_var("ORT_DYLIB_PATH", &candidate);
-                }
-                break;
-            }
-        }
-    }
 }
